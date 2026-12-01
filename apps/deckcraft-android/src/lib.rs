@@ -13,32 +13,36 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod bridge;
+pub mod files;
 pub mod touch;
 
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
+use craft::host::{AppInfo, Host, Wake};
+use craft::platform::open::{FileIntake, IntakeSender};
+use craft::settings::Location;
+use craft::ui::runtime::InstallSpec;
+use craft::window::policy::Frame;
+use deckcraft_ui_egui::{Platform, SlideApp};
+
 use bridge::Bridge;
-use deckcraft_engine::Session;
-use deckcraft_ui_egui::{Inbox, InboxEvent, InboxFile, Services, SlideApp};
+use files::AndroidFiles;
 
 /// How often the bridge folder is checked while a picker or a save is open.
 const POLL_EVERY: Duration = Duration::from_millis(200);
 
-/// Bridge request id -> the app's request id (from `begin_external_file`), so a late answer is
-/// applied to the slide that asked and a cancelled one to nothing.
-type Targets = Rc<RefCell<HashMap<u64, u64>>>;
+/// Where Android keeps its system fonts. The framework's font catalog scans no folders on Android
+/// by itself, so they are handed to it.
+const SYSTEM_FONT_DIRS: [&str; 3] = ["/system/fonts", "/system_ext/fonts", "/product/fonts"];
 
-/// Wraps the app to move what the bridge delivers into the right inbox.
+/// Wraps the app to feed what the bridge delivers into the file service and the intake.
 struct AndroidShell {
     app: SlideApp,
-    inbox: Inbox,
-    bridge: Rc<Bridge>,
-    /// Open requests shown and not yet answered, by bridge id.
-    targets: Targets,
+    bridge: Arc<Bridge>,
+    files: Arc<AndroidFiles>,
+    intake: IntakeSender,
     touch: touch::TouchScroll,
     insets: [f32; 4],
     insets_read: f64,
@@ -79,20 +83,7 @@ impl eframe::App for AndroidShell {
             s.interact_handle_opacity = 0.95;
             s.foreground_color = true;
         });
-        let polled = self.bridge.poll();
-        for (id, name, bytes) in polled.files {
-            if let Some(request) = self.targets.borrow_mut().remove(&id) {
-                push(&self.inbox, InboxEvent::File(InboxFile { id: request, name, bytes }));
-                ctx.request_repaint();
-            }
-        }
-        for id in polled.cancelled_opens {
-            if let Some(request) = self.targets.borrow_mut().remove(&id) {
-                push(&self.inbox, InboxEvent::Cancelled { id: request });
-                ctx.request_repaint();
-            }
-        }
-        if !self.targets.borrow().is_empty() {
+        if self.files.pump(&self.intake) {
             ctx.request_repaint_after(POLL_EVERY);
         }
         self.app.logic(ctx);
@@ -113,50 +104,45 @@ impl eframe::App for AndroidShell {
     }
 }
 
-fn push(inbox: &Inbox, event: InboxEvent) {
-    inbox.lock().unwrap_or_else(|e| e.into_inner()).push(event);
-}
-
-fn services(inbox: Inbox, bridge: Rc<Bridge>, targets: Targets) -> Services {
-    let save_bridge = bridge.clone();
-    let save_again = bridge.clone();
-    Services {
-        // `purpose` is `open`, `picture`, `audio` or `video`; Kotlin filters the system picker by it.
-        open_async: Some(Box::new(move |purpose: &str, request: u64| match bridge.request_open(purpose) {
-            Ok(id) => {
-                targets.borrow_mut().insert(id, request);
-            }
-            Err(e) => log::error!("couldn't ask for the open picker: {e}"),
-        })),
-        // No `pick_save`: like the web build, saving hands the bytes to the host, which here asks
-        // Android's system picker where they go.
-        write: Some(Box::new(move |name: &str, bytes: &[u8]| {
-            save_bridge.request_save(name, bytes).map(|_| ()).map_err(|e| format!("couldn't hand {name} to Android: {e}"))
-        })),
-        download: Some(Box::new(move |name: &str, bytes: &[u8]| {
-            if let Err(e) = save_again.request_save(name, bytes) {
-                log::error!("couldn't hand {name} to Android: {e}");
-            }
-        })),
-        inbox: Some(inbox),
-        ..Default::default()
-    }
-}
-
 /// Starts the app. `bridge_root` is a folder in the app's private storage shared with the Kotlin side.
 pub fn run(options: eframe::NativeOptions, bridge_root: PathBuf) -> eframe::Result {
     eframe::run_native(
         "DeckCraft",
         options,
-        Box::new(move |_cc| {
-            let bridge = Rc::new(Bridge::new(&bridge_root).map_err(|e| format!("bridge folder {}: {e}", bridge_root.display()))?);
-            let inbox: Inbox = Inbox::default();
-            let targets: Targets = Rc::default();
-            let mut app = SlideApp::new(Session::new(), services(inbox.clone(), bridge.clone(), targets.clone()));
+        Box::new(move |cc| {
+            let ctx = cc.egui_ctx.clone();
+            let bridge = Arc::new(Bridge::new(&bridge_root).map_err(|e| format!("bridge folder {}: {e}", bridge_root.display()))?);
+            let files = Arc::new(AndroidFiles::new(bridge.clone()));
+            let wake_ctx = ctx.clone();
+            let wake = Wake::new(move || wake_ctx.request_repaint());
+            craft::font_catalog::app::start(craft::font_catalog::app::AppFonts {
+                dirs: SYSTEM_FONT_DIRS.iter().map(PathBuf::from).collect(),
+                on_change: Some(Arc::new({
+                    let wake = wake.clone();
+                    move |_| wake.wake()
+                })),
+                ..Default::default()
+            });
+            let host = Host::builder(AppInfo { id: "deckcraft", name: "DeckCraft", version: env!("CARGO_PKG_VERSION") })
+                .files(files.clone())
+                .build();
+            let (intake, sender) = FileIntake::new(wake);
+            let settings_dir = bridge_root.parent().map(|p| p.join("settings")).unwrap_or_else(|| bridge_root.join("settings"));
+            let settings = match std::fs::create_dir_all(&settings_dir) {
+                Ok(()) => Location::Dir(settings_dir),
+                Err(e) => {
+                    log::warn!("preferences stay in memory: {e}");
+                    Location::Memory
+                }
+            };
+            let install = InstallSpec::new(craft::host::target::ShellInfo::default(), Arc::new(craft::window::system::NoWindows))
+                .app_id(deckcraft_ui_egui::os_window::app_id());
+            let platform = Platform { install, host, settings, intake: Some(intake), audio_out: None, control: None, frame: Frame::Native, at_exit: None };
+            let mut app = SlideApp::new(&ctx, platform).map_err(|e| format!("DeckCraft could not start: {e}"))?;
             if let Err(e) = app.run("file.new", serde_json::json!({})) {
                 log::error!("new presentation: {e}");
             }
-            Ok(Box::new(AndroidShell { app, inbox, bridge, targets, touch: touch::TouchScroll::default(), insets: [0.0; 4], insets_read: -1.0 }))
+            Ok(Box::new(AndroidShell { app, bridge, files, intake: sender, touch: touch::TouchScroll::default(), insets: [0.0; 4], insets_read: -1.0 }))
         }),
     )
 }
