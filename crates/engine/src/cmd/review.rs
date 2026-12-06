@@ -5,7 +5,9 @@ use std::sync::Arc;
 use deckcraft_model::Comment;
 use serde_json::{Value, json};
 
-use super::*;
+use super::{
+    CommandSpec, always, bad, base64_decode, bool_or, bool_param, cmd, f64_or, has_doc, has_slide, has_text, id_param, ok, str_param, usize_param,
+};
 use crate::{Result, Session, Target, UiRequest};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -56,9 +58,26 @@ pub fn specs() -> Vec<CommandSpec> {
             has_text,
             insert_synonym
         ),
-        cmd!(noundo "review.compare", "Compare", ["Review", "Compare"], None, "{path} | {name, data: base64} — compare with a revised copy → {name, changes}", has_doc, compare),
-        cmd!(query "review.revisions", "Revisions", [], None, "{} → {name, changes: [{kind: inserted|deleted|changed, slide, revised, details}]}", has_doc, revisions),
-        cmd!("review.accept", "Accept Revision", ["Review", "Compare"], None, "{index} | {all: true}", comparing, accept),
+        cmd!(noundo "review.compare", "Compare", ["Review", "Compare"], None, "{path} | {name, data: base64} — compare the open deck with another file → {name, changes: [{kind, slide, number, onlyIn?, revised, details}]}; each change is described from the open deck: `onlyIn: \"deck\"` is in the deck and not in the file, `onlyIn: \"file\"` is in the file and not in the deck, `changed` is in both and differs; `slide` is 0-based, `number` the editor's slide number; review.accept takes the FILE's side, so it deletes what is only in the deck (Accept All keeps the deck's last remaining slide rather than deleting it)", has_doc, compare),
+        cmd!(query "review.revisions", "Revisions", [], None, "{} → {name, changes: [{kind: inserted|deleted|changed, slide (0-based), number (editor's), onlyIn?: deck|file, revised, details}]}; `onlyIn: deck` = only in the open deck, `file` = only in the compared file; accepting takes the file's side", has_doc, revisions),
+        cmd!(
+            "review.accept",
+            "Accept Revision",
+            ["Review", "Compare"],
+            None,
+            "{index} | {all: true} — accept the compared file's side of a change (or all): what is only in the file is added, what is only in the open deck is deleted (all: true leaves the deck's last remaining slide in place), a changed slide becomes the file's",
+            comparing,
+            accept
+        ),
+        cmd!(
+            noundo "review.reject",
+            "Reject Revision",
+            ["Review", "Compare"],
+            None,
+            "{index} | {all: true} → {rejected} (drop revisions without applying them: the open deck stays as it is; not an undo step)",
+            comparing,
+            reject
+        ),
         cmd!(noundo "review.endCompare", "End Review", ["Review", "Compare"], None, "{}", comparing, end_compare),
         cmd!(noundo "show.fromStart", "Play from Start", ["Slide Show", "Start Slide Show"], Some("Cmd+Shift+Enter"), "{}", has_slide, |s, _| start(s, 0)),
         cmd!(noundo "show.fromCurrent", "Play from Current Slide", ["Slide Show", "Start Slide Show"], Some("Cmd+Enter"), "{}", has_slide, |s, _| {
@@ -200,7 +219,7 @@ fn neighbour(s: &mut Session, p: &Value, forward: bool) -> Result<Value> {
     let cmd = if forward { "comment.next" } else { "comment.prev" };
     let (threads, slide, index) = {
         let st = s.doc()?;
-        (comment_threads(&st.doc), usize_param(p, "slide").unwrap_or(st.selection.slide), usize_param(p, "index"))
+        (comment_threads(&st.doc), usize_param(p, "slide").unwrap_or(st.selection.slide), super::opt_usize_param(p, "index", cmd)?)
     };
     if threads.is_empty() {
         return Err(bad(cmd, "no comments"));
@@ -227,6 +246,134 @@ fn neighbour(s: &mut Session, p: &Value, forward: bool) -> Result<Value> {
     Ok(json!({"slide": slide, "index": index, "text": text}))
 }
 
+/// Whether alternative text is a picture's file name and nothing else: one word ending in a
+/// picture file's extension (`IMG_2041.png`, `C:\\photos\\a.JPG`), a spaced name with a file
+/// name's shape (`Screenshot 2024 at 10.00.png`), or the exact name of the file the picture
+/// came from, spaces and all.
+const PICTURE_EXTENSIONS: [&str; 15] = ["png", "jpg", "jpeg", "jpe", "gif", "bmp", "tif", "tiff", "webp", "svg", "emf", "wmf", "heic", "avif", "ico"];
+
+/// Containers Insert Video and Insert Audio take, so a clip's default alt text (its file name,
+/// `clip.mp4`) is reported the way a picture's is (#2549). The MP4 family is wider than `.mp4` and
+/// `.mov`: `content_type` types any `ftyp` file as video/mp4 unless it is `.m4a`, `.m4b` or `.mov`.
+/// The list can't name every file the commands take — bytes that probe as video pass under any
+/// extension — and the picture list has the same kind of gap (`.jfif`), which is a separate issue.
+const MEDIA_EXTENSIONS: [&str; 28] = [
+    "mp4", "m4v", "m4p", "mov", "3gp", "3g2", "f4v", "ogv", "webm", "mkv", "avi", "wmv", "asf", "mp3", "m4a", "m4b", "aac", "wav", "aif", "aiff",
+    "flac", "ogg", "oga", "opus", "wma", "mka", "weba", "caf",
+];
+
+fn is_file_name(alt: &str, file: Option<&str>) -> bool {
+    is_file_name_with(alt, file, &PICTURE_EXTENSIONS, &[&PICTURE_EXTENSIONS])
+}
+
+/// Whether a clip's alt text is its media file's name. Media shapes keep the picture rule as well,
+/// so an image file name in their alt text stays reported, and a description inside a clip's alt
+/// text may name an image as well as the clip.
+fn is_media_file_name(alt: &str, file: Option<&str>) -> bool {
+    is_file_name_with(alt, file, &MEDIA_EXTENSIONS, &[&PICTURE_EXTENSIONS, &MEDIA_EXTENSIONS])
+}
+
+/// `extensions` are the containers that may end the alt text; `mentioned` are the lists a file
+/// named inside a longer description may end in, which is wider for a clip's alt text.
+fn is_file_name_with(alt: &str, file: Option<&str>, extensions: &[&str], mentioned: &[&[&str]]) -> bool {
+    let alt = alt.trim();
+    if alt.is_empty() {
+        return false;
+    }
+    if file.is_some_and(|f| f.trim().eq_ignore_ascii_case(alt)) {
+        return true;
+    }
+    let Some((stem, ext)) = alt.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() || !extensions.iter().any(|e| ext.eq_ignore_ascii_case(e)) {
+        return false;
+    }
+    !alt.contains(char::is_whitespace) || is_spaced_file_name(stem, mentioned)
+}
+
+/// Whether a stem that ends in a known file extension has a file name's shape rather than a
+/// sentence's. A path is a name even when a folder has spaces. Otherwise a stem of three words or
+/// fewer is a name, and a longer stem must have at least two name parts: digits, `_`, `-`, an
+/// internal `.`, an uppercase after the first letter, or a multi-letter all-caps word.
+fn is_spaced_file_name(stem: &str, mentioned: &[&[&str]]) -> bool {
+    // A path is a file name even when a folder has spaces; a slash inside a descriptive clause is
+    // not, so the clause check still follows for non-path stems.
+    if is_path_shaped(stem) {
+        return true;
+    }
+    // A description that mentions a file inside a sentence is prose, not a file name.
+    if mentions_a_file(stem, mentioned) {
+        return false;
+    }
+    // Clause punctuation introduces a description: "A red square, from IMG_2041.png".
+    if stem.contains([',', ';', ':', '!', '?']) {
+        return false;
+    }
+    let words: Vec<&str> = stem.split_whitespace().collect();
+    if words.len() <= 3 {
+        return !words.is_empty();
+    }
+    words.iter().filter(|word| is_name_part(word)).count() >= 2
+}
+
+/// Whether the stem starts like a path: a root (`/`, `\`, `~`), a drive letter, or one unspaced
+/// first segment followed by a separator. `"A red square, from photos/IMG_2041"` is a clause, not a
+/// path, while `C:\Users\Jane, Doe\...` and `photos/IMG 2041` are paths.
+fn is_path_shaped(stem: &str) -> bool {
+    let Some(at) = stem.find(['/', '\\']) else {
+        return false;
+    };
+    let head = &stem[..at];
+    head.is_empty()
+        || head == "~"
+        || (head.len() == 2 && head.as_bytes()[0].is_ascii_alphabetic() && head.as_bytes()[1] == b':')
+        || !head.contains(char::is_whitespace)
+}
+
+/// Whether a word names a file inside a longer description: a known extension follows its last
+/// dot (`IMG_2041.png`). A trailing dot (`Dr.`) has no extension after it.
+fn mentions_a_file(stem: &str, extension_lists: &[&[&str]]) -> bool {
+    stem.split_whitespace().any(|word| {
+        let Some((before, ext)) = word.rsplit_once('.') else {
+            return false;
+        };
+        !before.is_empty() && extension_lists.iter().any(|list| list.iter().any(|e| ext.eq_ignore_ascii_case(e)))
+    })
+}
+
+/// Whether one word looks like part of a file name rather than ordinary prose: a digit, a
+/// separator, an internal dot, an uppercase after the first letter, or a multi-letter all-caps word.
+fn is_name_part(word: &str) -> bool {
+    let mut chars = word.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let internal_dot = word.split('.').count() > 1 && !word.starts_with('.') && !word.ends_with('.');
+    word.chars().any(|c| c.is_ascii_digit() || matches!(c, '_' | '-'))
+        || internal_dot
+        || chars.any(char::is_uppercase)
+        || (word.len() > 1 && first.is_uppercase() && word.chars().all(|c| c.is_uppercase() || c.is_ascii_digit()))
+}
+
+/// The name of the file a shape's picture or clip came from, if it has one.
+fn shape_file<'a>(doc: &'a deckcraft_model::Presentation, sh: &deckcraft_model::Shape) -> Option<&'a str> {
+    match &sh.kind {
+        deckcraft_model::ShapeKind::Picture { fill } => doc.media(fill.media).map(|m| m.name.as_str()),
+        deckcraft_model::ShapeKind::Media(clip) => doc.media(clip.media).map(|m| m.name.as_str()),
+        _ => None,
+    }
+}
+
+/// Whether the alt text says nothing a screen reader can use: the name of the file behind the
+/// shape. Insert Picture and Insert Video/Audio name a shape after its file (#2224); a clip's alt
+/// text is checked for media containers as well, since Insert Video/Audio uses that file name
+/// (#2549). A picture's own file name and image names stay reported by the picture rule.
+fn alt_is_file_name(doc: &deckcraft_model::Presentation, sh: &deckcraft_model::Shape) -> bool {
+    let file = shape_file(doc, sh);
+    is_file_name(&sh.descr, file) || (matches!(sh.kind, deckcraft_model::ShapeKind::Media(_)) && is_media_file_name(&sh.descr, file))
+}
+
 fn accessibility(s: &mut Session, _p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let mut out = vec![];
@@ -242,8 +389,12 @@ fn accessibility(s: &mut Session, _p: &Value) -> Result<Value> {
                     | deckcraft_model::ShapeKind::Media(_)
                     | deckcraft_model::ShapeKind::Group { .. }
             );
-            if needs_alt && sh.descr.trim().is_empty() && !sh.decorative {
+            if sh.descr.trim().is_empty() && !sh.decorative && (needs_alt || crate::icons::is_inserted_icon(sh)) {
                 out.push(json!({"slide": i, "shape": sh.id, "name": sh.name, "issue": "Missing alternative text"}));
+            } else if needs_alt && !sh.decorative && alt_is_file_name(&st.doc, sh) {
+                // Insert Picture and Insert Video/Audio name a shape after its file, which is all
+                // a screen reader would then say (#2224, #2549).
+                out.push(json!({"slide": i, "shape": sh.id, "name": sh.name, "issue": "Alternative text is a file name"}));
             }
         });
         // Low-contrast text against the slide background.
@@ -253,19 +404,31 @@ fn accessibility(s: &mut Session, _p: &Value) -> Result<Value> {
                 _ => None,
             };
             if let Some(bg) = bg {
-                for sh in &sl.shapes {
-                    let Some(t) = &sh.text else { continue };
-                    let Some(para) = t.paragraphs.iter().find(|p| !p.is_empty()) else { continue };
-                    let rp = deckcraft_model::resolve::run(&ctx, sh, para, &para.runs.first().map(|r| r.props.clone()).unwrap_or_default());
+                deckcraft_model::walk(&sl.shapes, &mut |sh, _| {
+                    let Some(t) = &sh.text else { return };
                     let (fill, _) = deckcraft_model::resolve::fill(&ctx, sh);
                     if fill.as_ref().is_some_and(|f| !f.is_none()) {
-                        continue;
+                        return;
                     }
-                    let fg = deckcraft_model::resolve::text_color(&ctx, &rp);
-                    if fg.contrast(bg) < 3.0 {
-                        out.push(json!({"slide": i, "shape": sh.id, "name": sh.name, "issue": format!("Hard-to-read text contrast ({:.1}:1)", fg.contrast(bg))}));
+                    let low = t
+                        .paragraphs
+                        .iter()
+                        .flat_map(|para| {
+                            // A line break or blank run shows no glyphs, so its colour can't be hard to read.
+                            para.runs.iter().filter(|run| run.kind != deckcraft_model::text::RunKind::Break && !run.text.trim().is_empty()).map(
+                                |run| {
+                                    let rp = deckcraft_model::resolve::run(&ctx, sh, para, &run.props);
+                                    deckcraft_model::resolve::text_color(&ctx, &rp).contrast(bg)
+                                },
+                            )
+                        })
+                        .find(|contrast| *contrast < 3.0);
+                    if let Some(contrast) = low {
+                        out.push(
+                            json!({"slide": i, "shape": sh.id, "name": sh.name, "issue": format!("Hard-to-read text contrast ({contrast:.1}:1)")}),
+                        );
                     }
-                }
+                });
             }
         }
     }
@@ -336,7 +499,7 @@ fn spelling(s: &mut Session, p: &Value) -> Result<Value> {
             }
             out.push(v);
         }
-        let rep: Vec<usize> = crate::spell::repeated(para, &default).iter().map(|w| w.start).collect();
+        let rep: std::collections::HashSet<usize> = crate::spell::repeated(para, &default).iter().map(|w| w.start).collect();
         for w in crate::spell::paragraph_words(para, &default) {
             if ignore.contains(&w.text.to_lowercase()) || rep.contains(&w.start) {
                 continue;
@@ -390,22 +553,29 @@ fn add_to_dictionary(_s: &mut Session, p: &Value) -> Result<Value> {
 /// Replace whole-word `from` with `to` in `text`; how many were replaced.
 fn replace_word(text: &mut String, from: &str, to: &str, all: bool) -> usize {
     let is_word = |c: char| c.is_alphanumeric() || c == '\'' || c == '’';
-    let mut n = 0;
-    let mut at = 0;
+    // The result is built in one pass; the text is not edited in place for every match.
+    let mut out = String::new();
+    let (mut n, mut at, mut copied) = (0, 0, 0);
     while let Some(i) = text.get(at..).and_then(|t| t.find(from)).map(|i| i + at) {
         let end = i + from.len();
-        let before = text.get(..i).and_then(|t| t.chars().next_back()).is_some_and(is_word);
+        // The character before the match as the edited text would have it.
+        let before = text.get(copied..i).and_then(|t| t.chars().next_back()).or_else(|| out.chars().next_back()).is_some_and(is_word);
         let after = text.get(end..).and_then(|t| t.chars().next()).is_some_and(is_word);
         if before || after {
             at = end;
             continue;
         }
-        text.replace_range(i..end, to);
+        out.push_str(text.get(copied..i).unwrap_or_default());
+        out.push_str(to);
         n += 1;
-        at = i + to.len();
+        (at, copied) = (end, end);
         if !all {
             break;
         }
+    }
+    if n > 0 {
+        out.push_str(text.get(copied..).unwrap_or_default());
+        *text = out;
     }
     n
 }
@@ -421,7 +591,7 @@ fn spelling_change(s: &mut Session, p: &Value) -> Result<Value> {
     // One exact occurrence (a squiggled word): paragraph `para`, from character `start`.
     if let (Some(id), Some(para), Some(start)) = (shape, usize_param(p, "para"), usize_param(p, "start")) {
         let id = deckcraft_model::ShapeId(u32::try_from(id).map_err(|_| bad("review.spellingChange", "bad `shape`"))?);
-        let end = start + word.chars().count();
+        let end = start.checked_add(word.chars().count()).ok_or_else(|| bad("review.spellingChange", "bad `start`"))?;
         let cell = usize_param(p, "row").zip(usize_param(p, "col"));
         let slide = {
             let st = s.doc()?;
@@ -655,7 +825,7 @@ fn revised_bytes(p: &Value) -> Result<(String, Vec<u8>)> {
 fn revisions_json(st: &crate::DocState) -> Result<Value> {
     let c = st.compare.as_ref().ok_or_else(|| bad("review.revisions", "not comparing"))?;
     let name = std::path::Path::new(&c.name).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| c.name.clone());
-    Ok(json!({"name": name, "changes": crate::compare::diff(&st.doc, &c.revised, c.by_position), "byPosition": c.by_position}))
+    Ok(json!({"name": name, "changes": crate::compare::pending(&st.doc, c), "byPosition": c.by_position}))
 }
 
 fn compare(s: &mut Session, p: &Value) -> Result<Value> {
@@ -663,7 +833,7 @@ fn compare(s: &mut Session, p: &Value) -> Result<Value> {
     let revised = super::file::open_presentation(&name, &bytes)?;
     let st = s.doc_mut()?;
     let by_position = crate::compare::unrelated(&st.doc, &revised);
-    st.compare = Some(crate::compare::Compare { name, revised: Arc::new(revised), by_position });
+    st.compare = Some(crate::compare::Compare { name, revised: Arc::new(revised), by_position, rejected: Default::default() });
     s.ui_requests.push(UiRequest::Pane { id: "revisions".into() });
     revisions_json(s.doc()?)
 }
@@ -673,7 +843,8 @@ fn revisions(s: &mut Session, _: &Value) -> Result<Value> {
 }
 
 fn accept(s: &mut Session, p: &Value) -> Result<Value> {
-    let (rev, by_pos) = s.doc()?.compare.as_ref().map(|c| (c.revised.clone(), c.by_position)).ok_or_else(|| bad("review.accept", "not comparing"))?;
+    let cmp = s.doc()?.compare.clone().ok_or_else(|| bad("review.accept", "not comparing"))?;
+    let rev = cmp.revised.clone();
     let all = bool_param(p, "all").unwrap_or(false);
     let index = usize_param(p, "index");
     if !all && index.is_none() {
@@ -684,7 +855,7 @@ fn accept(s: &mut Session, p: &Value) -> Result<Value> {
         // Each accept shifts indices, so the list is recomputed; bounded by the slide counts.
         let limit = doc.slides.len().saturating_add(rev.slides.len()).saturating_add(1);
         for _ in 0..limit {
-            let changes = crate::compare::diff(doc, &rev, by_pos);
+            let changes = crate::compare::pending(doc, &cmp);
             let c = if all {
                 changes.into_iter().find(|c| !(c.kind == crate::compare::ChangeKind::Deleted && doc.slides.len() <= 1))
             } else {
@@ -707,6 +878,24 @@ fn accept(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+fn reject(s: &mut Session, p: &Value) -> Result<Value> {
+    let all = bool_param(p, "all").unwrap_or(false);
+    let index = usize_param(p, "index");
+    if !all && index.is_none() {
+        return Err(bad("review.reject", "give `index` or `all`"));
+    }
+    let st = s.doc_mut()?;
+    let doc = st.doc.clone();
+    let c = st.compare.as_mut().ok_or_else(|| bad("review.reject", "not comparing"))?;
+    let pending = crate::compare::pending(&doc, c);
+    let picked: Vec<_> = if all { pending } else { pending.into_iter().nth(index.unwrap_or(0)).into_iter().collect() };
+    if picked.is_empty() {
+        return Err(bad("review.reject", "no such revision"));
+    }
+    c.rejected.extend(picked.iter().map(|ch| crate::compare::ChangeKey::of(&doc, ch)));
+    Ok(json!({"rejected": picked.len()}))
+}
+
 fn end_compare(s: &mut Session, _: &Value) -> Result<Value> {
     s.doc_mut()?.compare = None;
     ok()
@@ -714,6 +903,49 @@ fn end_compare(s: &mut Session, _: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    /// The replacement as it ran before: edited in place for every match.
+    fn replace_word_in_place(text: &mut String, from: &str, to: &str, all: bool) -> usize {
+        let is_word = |c: char| c.is_alphanumeric() || c == '\'' || c == '’';
+        let mut n = 0;
+        let mut at = 0;
+        while let Some(i) = text.get(at..).and_then(|t| t.find(from)).map(|i| i + at) {
+            let end = i + from.len();
+            let before = text.get(..i).and_then(|t| t.chars().next_back()).is_some_and(is_word);
+            let after = text.get(end..).and_then(|t| t.chars().next()).is_some_and(is_word);
+            if before || after {
+                at = end;
+                continue;
+            }
+            text.replace_range(i..end, to);
+            n += 1;
+            at = i + to.len();
+            if !all {
+                break;
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn replace_word_matches_the_in_place_version() {
+        let cases = [
+            ("a a b a", "a", "x", true),
+            ("aa a. a", "a", "bb", true),
+            ("a-a -a-", "-", "ab", true),
+            ("foo. foo.", "foo.", "", true),
+            ("it's it", "it", "so", true),
+            ("x.x. x.", "x.", "y", true),
+            ("a a a", "a", "b", false),
+            ("none", "z", "q", true),
+            ("é é", "é", "e", true),
+        ];
+        for (text, from, to, all) in cases {
+            let (mut a, mut b) = (text.to_string(), text.to_string());
+            let (na, nb) = (replace_word(&mut a, from, to, all), replace_word_in_place(&mut b, from, to, all));
+            assert_eq!((na, a), (nb, b), "{text:?} {from:?} -> {to:?}");
+        }
+    }
+
     use super::*;
     use serde_json::json;
 
@@ -760,6 +992,40 @@ mod tests {
         s.execute("slide.go", &json!({"index": 0})).unwrap();
         let here = s.execute("comment.next", &json!({})).unwrap();
         assert_eq!(here["text"], "on first");
+    }
+
+    #[test]
+    fn malformed_comment_navigation_index_does_not_change_selection() {
+        let mut s = Session::with_new();
+        s.execute("comment.add", &json!({"text": "first"})).unwrap();
+        s.execute("shape.insert", &json!({"preset": "rect", "rect": [10.0, 10.0, 40.0, 40.0]})).unwrap();
+        s.execute("slide.new", &json!({})).unwrap();
+        s.execute("comment.add", &json!({"text": "second"})).unwrap();
+        s.execute("slide.go", &json!({"index": 0})).unwrap();
+        let shape = s.doc().unwrap().doc.slides.first().and_then(|slide| slide.shapes.first()).map(|shape| shape.id).unwrap();
+        s.doc_mut().unwrap().selection.shapes = vec![shape];
+
+        for (command, value) in [
+            ("comment.next", json!(-1)),
+            ("comment.next", json!(1.5)),
+            ("comment.next", json!("bad")),
+            ("comment.prev", json!(-1)),
+            ("comment.prev", json!(1.5)),
+            ("comment.prev", json!("bad")),
+        ] {
+            let before = s.doc().unwrap().selection.clone();
+            let error = s.execute(command, &json!({"index": value})).unwrap_err();
+            assert!(error.to_string().contains("valid index"), "{command} {value}: {error}");
+            assert_eq!(s.doc().unwrap().selection, before, "{command} {value}");
+        }
+
+        let zero = s.execute("comment.next", &json!({"slide": 0, "index": 0})).unwrap();
+        assert_eq!(zero["slide"], 1);
+        assert_eq!(zero["index"], 0);
+        s.execute("slide.go", &json!({"index": 0})).unwrap();
+        let omitted = s.execute("comment.next", &json!({})).unwrap();
+        assert_eq!(omitted["slide"], 0);
+        assert_eq!(omitted["index"], 0);
     }
 
     #[test]
@@ -813,5 +1079,382 @@ mod tests {
         }
         s.execute("comment.delete", &json!({})).unwrap();
         assert!(s.active().unwrap().doc.slides[0].comments.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod spelling_change_range_tests {
+    use crate::{EngineError, Session};
+    use serde_json::json;
+
+    #[test]
+    fn spelling_change_huge_start_is_bad_params() {
+        let mut s = Session::with_new();
+        let r = s.execute("insert.textBox", &json!({"text": "Hello"})).unwrap();
+        let id = r["id"].clone();
+        let err = s.execute("review.spellingChange", &json!({"shape": id, "para": 0, "start": u64::MAX, "word": "Hello", "to": "x"})).unwrap_err();
+        assert!(matches!(err, EngineError::BadParams { .. }), "{err:?}");
+    }
+}
+
+#[cfg(test)]
+mod accessibility_contrast_tests {
+    use super::*;
+    use deckcraft_model::text::{Paragraph, Run, RunKind, RunProps};
+    use deckcraft_model::{ColorRef, Fill, Rgba, Shape, ShapeId, ShapeKind, TextBody};
+    use serde_json::json;
+
+    fn run(text: &str, color: Rgba) -> Run {
+        Run::with(text, RunProps { fill: Some(Fill::solid(ColorRef::rgb(color))), ..Default::default() })
+    }
+
+    fn text_shape(id: u32, name: &str, paragraphs: Vec<Paragraph>) -> Shape {
+        Shape { id: ShapeId(id), name: name.into(), text: Some(TextBody { paragraphs, ..Default::default() }), ..Default::default() }
+    }
+
+    #[test]
+    fn contrast_checks_mixed_runs_later_paragraphs_and_group_descendants_once() {
+        let mut s = Session::with_new();
+        s.edit(|doc, _| {
+            let black = Rgba::BLACK;
+            let white = Rgba::WHITE;
+            let mixed = Paragraph { runs: vec![run("visible", black), run("hidden", white)], ..Default::default() };
+            let later = vec![
+                Paragraph { runs: vec![run("visible", black)], ..Default::default() },
+                Paragraph { runs: vec![run("hidden", white)], ..Default::default() },
+            ];
+            let child = text_shape(5, "nested text", vec![Paragraph { runs: vec![run("hidden", white)], ..Default::default() }]);
+            let group = Shape {
+                id: ShapeId(4),
+                name: "group".into(),
+                descr: "group of text".into(),
+                kind: ShapeKind::Group {
+                    children: vec![Shape {
+                        id: ShapeId(7),
+                        name: "nested group".into(),
+                        descr: "nested group of text".into(),
+                        kind: ShapeKind::Group { children: vec![child], child: Default::default() },
+                        ..Default::default()
+                    }],
+                    child: Default::default(),
+                },
+                ..Default::default()
+            };
+            let sl = Arc::make_mut(doc.slides.get_mut(0).ok_or_else(|| bad("test", "no slide"))?);
+            sl.shapes = vec![
+                text_shape(2, "mixed", vec![mixed]),
+                text_shape(3, "later paragraph", later),
+                group,
+                text_shape(6, "black control", vec![Paragraph { runs: vec![run("visible", black)], ..Default::default() }]),
+                text_shape(
+                    8,
+                    "invisible white runs",
+                    vec![Paragraph {
+                        runs: vec![run("visible", black), Run { kind: RunKind::Break, ..run("\n", white) }, run("  ", white), run("visible", black)],
+                        ..Default::default()
+                    }],
+                ),
+            ];
+            Ok(())
+        })
+        .unwrap();
+
+        let issues = s.execute("review.accessibility", &json!({})).unwrap();
+        let contrasts: Vec<_> = issues
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|issue| issue["issue"].as_str().unwrap_or("").starts_with("Hard-to-read text contrast"))
+            .collect();
+        assert_eq!(contrasts.len(), 3, "{issues}");
+        for id in [2, 3, 5] {
+            assert!(contrasts.iter().any(|issue| issue["shape"] == id), "missing shape {id}: {issues}");
+        }
+        assert!(!contrasts.iter().any(|issue| issue["shape"] == 6), "black control warned: {issues}");
+        assert!(!contrasts.iter().any(|issue| issue["shape"] == 8), "white break or spaces warned: {issues}");
+    }
+
+    /// #2224: Insert Picture's alt text is the file name, which says nothing; it is reported until
+    /// it is described or marked decorative. A description that mentions a file is fine.
+    #[test]
+    fn alt_text_that_is_a_file_name_is_reported() {
+        let png: Vec<u8> = vec![
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 8, 0, 0, 0, 8, 8, 2, 0, 0, 0, 75, 109, 41, 220, 0, 0, 0, 17, 73,
+            68, 65, 84, 120, 156, 99, 184, 163, 161, 129, 21, 49, 12, 45, 9, 0, 123, 123, 75, 1, 251, 162, 81, 240, 0, 0, 0, 0, 73, 69, 78, 68, 174,
+            66, 96, 130,
+        ];
+        let mut s = Session::with_new();
+        let id = s.execute("insert.picture", &json!({"data": crate::cmd::base64_encode(&png), "name": "IMG_2041.png"})).unwrap()["id"].clone();
+        let named = |s: &mut Session| {
+            let issues = s.execute("review.accessibility", &json!({})).unwrap();
+            issues.as_array().unwrap().iter().filter(|i| i["shape"] == id && i["issue"] == "Alternative text is a file name").count()
+        };
+        assert_eq!(named(&mut s), 1);
+        for (text, decorative, expected) in [
+            ("photo.JPEG", false, 1),
+            ("C:\\Users\\me\\Pictures\\holiday.png", false, 1),
+            ("A red square", false, 0),
+            ("A red square, from IMG_2041.png", false, 0),
+            ("IMG_2041.png", true, 0),
+        ] {
+            s.execute("shape.altText", &json!({"text": text, "decorative": decorative, "ids": [id]})).unwrap();
+            assert_eq!(named(&mut s), expected, "{text:?} decorative {decorative}");
+        }
+        // A file name with spaces is reported when it is the picture's own file's.
+        let mut s = Session::with_new();
+        let id =
+            s.execute("insert.picture", &json!({"data": crate::cmd::base64_encode(&png), "name": "Screenshot 2024 at 10.00.png"})).unwrap()["id"]
+                .clone();
+        let issues = s.execute("review.accessibility", &json!({})).unwrap();
+        assert!(issues.as_array().unwrap().iter().any(|i| i["shape"] == id && i["issue"] == "Alternative text is a file name"), "{issues}");
+        assert!(!is_file_name("Version 2.0", None), "a version number is not a picture's extension");
+        assert!(!is_file_name(".png", None));
+        assert!(!is_file_name("A red square, from IMG_2041.png", None));
+        // A file name with spaces counts by its shape, with or without the picture's own name.
+        assert!(is_file_name("Screenshot 2024 at 10.00.png", Some("Screenshot 2024 at 10.00.png")));
+        assert!(is_file_name("Screenshot 2024 at 10.00.png", None), "a spaced name is recognised after the media item is renamed");
+    }
+
+    fn test_png() -> Vec<u8> {
+        vec![
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 8, 0, 0, 0, 8, 8, 2, 0, 0, 0, 75, 109, 41, 220, 0, 0, 0, 17, 73,
+            68, 65, 84, 120, 156, 99, 184, 163, 161, 129, 21, 49, 12, 45, 9, 0, 123, 123, 75, 1, 251, 162, 81, 240, 0, 0, 0, 0, 73, 69, 78, 68, 174,
+            66, 96, 130,
+        ]
+    }
+
+    fn file_name_issue_count(s: &mut Session) -> usize {
+        s.execute("review.accessibility", &json!({}))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|issue| issue["issue"] == "Alternative text is a file name")
+            .count()
+    }
+
+    fn pptx_round_trip(s: &mut Session) {
+        let saved = s.execute("file.saveBytes", &json!({"format": "pptx"})).unwrap();
+        s.execute("file.openBytes", &json!({"name": "deck.pptx", "data": saved["data"]})).unwrap();
+    }
+
+    #[test]
+    fn spaced_file_names_are_recognised_by_shape() {
+        for name in [
+            "Screenshot 2024 at 10.00.png",
+            "rough draft preview.png",
+            "Screen Shot 2024-11-30 at 09.41.12.png",
+            r"C:\Users\Me\My Pictures\holiday.png",
+            r"C:\Users\Jane, Doe\Pictures\holiday.png",
+        ] {
+            assert!(is_file_name(name, None), "{name:?} is a file name");
+        }
+        assert!(
+            is_file_name("Screenshot 2024 at 10.00.png", Some("image1.png")),
+            "the shape rule works when the media item was renamed by the round trip"
+        );
+        for text in [
+            "A red square, from IMG_2041.png",
+            "A red square, from photos/IMG_2041.png",
+            "A red square from IMG_2041.png",
+            "A Red Square From IMG_2041.png",
+            "A comparison of IMG_2041.png and IMG_2042.png",
+            "Portrait of Dr. A. Smith.png",
+            "Three markers in the upper corner of caption alt.png",
+            "The chart shows revenue in 2024.png",
+            "Version 2.0",
+            ".png",
+            "A red square",
+        ] {
+            assert!(!is_file_name(text, None), "{text:?} is not a file name");
+        }
+        for name in ["IMG_2041.png", "photo.JPEG", r"C:\Users\me\Pictures\holiday.png"] {
+            assert!(is_file_name(name, None), "{name:?} is still a file name");
+        }
+        assert!(is_file_name("Screenshot 2024 at 10.00.png", Some("Screenshot 2024 at 10.00.png")));
+    }
+
+    #[test]
+    fn a_spaced_picture_file_name_is_still_reported_after_a_pptx_round_trip() {
+        let png = test_png();
+        let mut s = Session::with_new();
+        s.execute("insert.picture", &json!({"data": crate::cmd::base64_encode(&png), "name": "Screenshot 2024 at 10.00.png"})).unwrap();
+        assert_eq!(file_name_issue_count(&mut s), 1, "reported before the save");
+
+        pptx_round_trip(&mut s);
+
+        let doc = s.execute("document.inspect", &json!({})).unwrap();
+        assert!(doc["media"].as_array().unwrap().iter().any(|m| m["name"] == "image1.png"), "the round trip renamed the media item: {doc}");
+        let slide = s.execute("slide.inspect", &json!({"index": 0})).unwrap();
+        assert!(
+            slide["shapes"].as_array().unwrap().iter().any(|sh| sh["altText"] == "Screenshot 2024 at 10.00.png"),
+            "the alt text survives the round trip: {slide}"
+        );
+        assert_eq!(file_name_issue_count(&mut s), 1, "reported after the save and reopen");
+    }
+
+    #[test]
+    fn a_description_that_mentions_a_file_is_not_reported_after_a_pptx_round_trip() {
+        let png = test_png();
+        let mut s = Session::with_new();
+        let id = s.execute("insert.picture", &json!({"data": crate::cmd::base64_encode(&png), "name": "IMG_2041.png"})).unwrap()["id"].clone();
+        s.execute("shape.altText", &json!({"text": "A red square, from IMG_2041.png", "ids": [id]})).unwrap();
+        assert_eq!(file_name_issue_count(&mut s), 0, "a description that mentions a file is clear");
+
+        pptx_round_trip(&mut s);
+
+        let slide = s.execute("slide.inspect", &json!({"index": 0})).unwrap();
+        assert!(
+            slide["shapes"].as_array().unwrap().iter().any(|sh| sh["altText"] == "A red square, from IMG_2041.png"),
+            "the description survives the round trip: {slide}"
+        );
+        assert_eq!(file_name_issue_count(&mut s), 0, "the description stays clear after the round trip");
+    }
+
+    #[test]
+    fn a_decorative_picture_with_a_spaced_file_name_is_not_reported_after_a_pptx_round_trip() {
+        let png = test_png();
+        let mut s = Session::with_new();
+        let id =
+            s.execute("insert.picture", &json!({"data": crate::cmd::base64_encode(&png), "name": "Screenshot 2024 at 10.00.png"})).unwrap()["id"]
+                .clone();
+        s.execute("shape.altText", &json!({"text": "Screenshot 2024 at 10.00.png", "decorative": true, "ids": [id]})).unwrap();
+        assert_eq!(file_name_issue_count(&mut s), 0, "a decorative picture is exempt");
+
+        pptx_round_trip(&mut s);
+
+        let slide = s.execute("slide.inspect", &json!({"index": 0})).unwrap();
+        assert!(
+            slide["shapes"].as_array().unwrap().iter().any(|sh| sh["altText"] == "Screenshot 2024 at 10.00.png"),
+            "the alt text survives, so only decorative suppresses the finding: {slide}"
+        );
+        assert_eq!(file_name_issue_count(&mut s), 0, "the decorative picture stays exempt after the round trip");
+    }
+
+    #[test]
+    fn one_word_names_and_paths_are_still_reported_after_a_pptx_round_trip() {
+        let png = test_png();
+        let mut s = Session::with_new();
+        let id = s.execute("insert.picture", &json!({"data": crate::cmd::base64_encode(&png), "name": "IMG_2041.png"})).unwrap()["id"].clone();
+        assert_eq!(file_name_issue_count(&mut s), 1, "the inserted file name is reported");
+
+        s.execute("shape.altText", &json!({"text": r"C:\Users\me\Pictures\holiday.png", "ids": [id]})).unwrap();
+        assert_eq!(file_name_issue_count(&mut s), 1, "a one-word path is reported");
+
+        pptx_round_trip(&mut s);
+
+        let slide = s.execute("slide.inspect", &json!({"index": 0})).unwrap();
+        assert!(
+            slide["shapes"].as_array().unwrap().iter().any(|sh| sh["altText"] == r"C:\Users\me\Pictures\holiday.png"),
+            "the path survives the round trip: {slide}"
+        );
+        assert_eq!(file_name_issue_count(&mut s), 1, "the one-word path is still reported after the round trip");
+    }
+
+    /// The file-name findings for one shape.
+    fn named(s: &mut Session, id: &Value) -> usize {
+        s.execute("review.accessibility", &json!({}))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|issue| issue["shape"] == *id && issue["issue"] == "Alternative text is a file name")
+            .count()
+    }
+
+    /// #2549: Insert Video and Insert Audio set the clip's alt text to its file name, the way
+    /// Insert Picture does, and a clip's alt text keeps the image names the picture rule caught.
+    #[test]
+    fn a_clip_named_after_its_file_is_reported() {
+        let mut s = Session::with_new();
+        let video = s
+            .execute(
+                "insert.video",
+                &json!({"name": "clip.mp4", "data": crate::cmd::base64_encode(include_bytes!("../../../media/tests/fixtures/clip-h264.mp4"))}),
+            )
+            .unwrap()["id"]
+            .clone();
+        let audio = s
+            .execute(
+                "insert.audio",
+                &json!({"name": "tone.wma", "data": crate::cmd::base64_encode(include_bytes!("../../../media/tests/fixtures/tone.wma"))}),
+            )
+            .unwrap()["id"]
+            .clone();
+        assert_eq!(named(&mut s, &video), 1, "a video named after its file");
+        assert_eq!(named(&mut s, &audio), 1, "an audio clip named after its file");
+
+        // A spaced media name is caught by the media rule: three words and a media container.
+        s.execute("shape.altText", &json!({"text": "Podcast Episode 12.wma", "ids": [audio]})).unwrap();
+        assert_eq!(named(&mut s, &audio), 1, "a spaced media name is reported");
+        s.execute("shape.altText", &json!({"text": "tone.wma", "ids": [audio]})).unwrap();
+
+        // A description that only mentions the file is prose, as it is for a picture.
+        s.execute("shape.altText", &json!({"text": "A clip of traffic, from clip.mp4", "ids": [video]})).unwrap();
+        assert_eq!(named(&mut s, &video), 0, "a description that mentions the file is clear");
+
+        // A description that names an image as well as the clip is prose too: the image name is a
+        // file, so the sentence is not a file name (#2549).
+        s.execute("shape.altText", &json!({"text": "A comparison of IMG_2041.png and Clip_2.mp4", "ids": [video]})).unwrap();
+        assert_eq!(named(&mut s, &video), 0, "a description that names an image and the clip is clear");
+
+        // An image file name in a clip's alt text was reported before and stays reported.
+        for text in ["diagram.png", "IMG 2041.png"] {
+            s.execute("shape.altText", &json!({"text": text, "ids": [video]})).unwrap();
+            assert_eq!(named(&mut s, &video), 1, "{text:?} in a clip's alt text is still reported");
+        }
+
+        // The MP4 family is wider than `.mp4`, `.m4a`, `.m4b` and `.mov`: Insert Video types any
+        // `ftyp` file as video/mp4, so its other container names are media file names too (#2549).
+        for text in ["clip.3g2", "clip.f4v", "clip.m4p"] {
+            s.execute("shape.altText", &json!({"text": text, "ids": [video]})).unwrap();
+            assert_eq!(named(&mut s, &video), 1, "{text:?} is a media file name");
+        }
+
+        // A media container is a clip's file name, not a picture's.
+        let picture =
+            s.execute("insert.picture", &json!({"data": crate::cmd::base64_encode(&test_png()), "name": "IMG_2041.png"})).unwrap()["id"].clone();
+        assert_eq!(named(&mut s, &picture), 1, "the picture's own file name is reported");
+        s.execute("shape.altText", &json!({"text": "clip.mp4", "ids": [picture, video]})).unwrap();
+        assert_eq!(named(&mut s, &picture), 0, "a video file name is not a picture's");
+        assert_eq!(named(&mut s, &video), 1, "the clip is still reported");
+    }
+
+    /// #2549: Insert Audio takes the `.mka` and `.weba` containers as `audio/webm`, and a spaced
+    /// media file name is still reported once the PPTX round trip has renamed the clip's media item,
+    /// so only the extension rule can find it.
+    #[test]
+    fn a_spaced_media_file_name_is_still_reported_after_a_pptx_round_trip() {
+        let mut s = Session::with_new();
+        // An embedded Matroska header, which the extension types as audio/webm.
+        let mka = vec![0x1A, 0x45, 0xDF, 0xA3, 0x01, 0x00, 0x00, 0x00];
+        let id =
+            s.execute("insert.audio", &json!({"name": "Podcast Episode 12.mka", "data": crate::cmd::base64_encode(&mka)})).unwrap()["id"].clone();
+        assert_eq!(named(&mut s, &id), 1, "the inserted file name is reported");
+
+        s.execute("shape.altText", &json!({"text": "Podcast Episode 12.weba", "ids": [id]})).unwrap();
+        assert_eq!(named(&mut s, &id), 1, "a `.weba` name is a media file name");
+
+        s.execute("shape.altText", &json!({"text": "Podcast Episode 12.wma", "ids": [id]})).unwrap();
+        assert_eq!(file_name_issue_count(&mut s), 1, "a spaced media name is reported");
+
+        pptx_round_trip(&mut s);
+
+        let doc = s.execute("document.inspect", &json!({})).unwrap();
+        let media_names: Vec<&str> = doc["media"].as_array().unwrap().iter().filter_map(|m| m["name"].as_str()).collect();
+        assert!(
+            media_names.iter().all(|name| !name.eq_ignore_ascii_case("Podcast Episode 12.mka")),
+            "the round trip renamed the media item, as it does a picture's: {doc}"
+        );
+        assert!(
+            media_names.iter().all(|name| !name.eq_ignore_ascii_case("Podcast Episode 12.wma")),
+            "no media item carries the alt text, so the exact-name rule cannot report it: {doc}"
+        );
+        let slide = s.execute("slide.inspect", &json!({"index": 0})).unwrap();
+        assert!(
+            slide["shapes"].as_array().unwrap().iter().any(|sh| sh["altText"] == "Podcast Episode 12.wma"),
+            "the alt text survives the round trip: {slide}"
+        );
+        assert_eq!(file_name_issue_count(&mut s), 1, "the spaced media name is still reported after the round trip");
     }
 }
