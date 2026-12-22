@@ -139,6 +139,8 @@ pub fn run(options: eframe::NativeOptions, bridge_root: PathBuf) -> eframe::Resu
                 .app_id(deckcraft_ui_egui::os_window::app_id());
             let platform = Platform { install, host, settings, intake: Some(intake), audio_out: None, control: None, frame: Frame::Native, at_exit: None };
             let mut app = SlideApp::new(&ctx, platform).map_err(|e| format!("DeckCraft could not start: {e}"))?;
+            // This fork ships without the community link.
+            app.hide_about_community_link();
             if let Err(e) = app.run("file.new", serde_json::json!({})) {
                 log::error!("new presentation: {e}");
             }
